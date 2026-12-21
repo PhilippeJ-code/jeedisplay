@@ -18,40 +18,45 @@
 
 require_once dirname(__FILE__) . '/../../../core/php/core.inc.php';
 
+function jeedisplay_cleanup_legacy_systemd()
+{
+    $serviceFile = '/etc/systemd/system/jeedom-jeedisplay.service';
+    if (file_exists($serviceFile)) {
+        exec(system::getCmdSudo() . 'systemctl disable jeedom-jeedisplay 2>/dev/null');
+        exec(system::getCmdSudo() . 'systemctl stop jeedom-jeedisplay 2>/dev/null');
+        exec(system::getCmdSudo() . 'rm -f ' . escapeshellarg($serviceFile));
+        exec(system::getCmdSudo() . 'systemctl daemon-reload 2>/dev/null');
+        return true;
+    }
+    return false;
+}
+
 // Fonction exécutée automatiquement après l'installation du plugin
 //
 function jeedisplay_install()
 {
-    // Installation du démon
-    //
-    exec(system::getCmdSudo() . 'cp '.dirname(__FILE__).'/../resources/jeedom-jeedisplay.service /etc/systemd/system/jeedom-jeedisplay.service');
-    exec(system::getCmdSudo() . 'systemctl daemon-reload');
-    exec(system::getCmdSudo() . 'systemctl start jeedom-jeedisplay');
-    exec(system::getCmdSudo() . 'systemctl enable jeedom-jeedisplay');
-    $active = trim(shell_exec('systemctl is-active jeedom-jeedisplay'));
-    $enabled = trim(shell_exec('systemctl is-enabled jeedom-jeedisplay'));
-    if ($active !== 'active' || $enabled !== 'enabled') {
-        log::add('jeedisplay', 'error', "Démon pas installé (is-active : " . $active . " is_enabled : " . $enabled);
-    }
+    jeedisplay_cleanup_legacy_systemd();
 }
 
 // Fonction exécutée automatiquement après la mise à jour du plugin
 //
 function jeedisplay_update()
 {
-    // Redémarrage du démon
-    //
-    exec(system::getCmdSudo() . 'systemctl restart jeedom-jeedisplay');
+    $migrated = jeedisplay_cleanup_legacy_systemd();
+    if (class_exists('jeedisplay')) {
+        $deamon_info = jeedisplay::deamon_info();
+        if ($migrated || $deamon_info['state'] == 'ok') {
+            jeedisplay::deamon_start();
+        }
+    }
 }
 
 // Fonction exécutée automatiquement après la suppression du plugin
 //
 function jeedisplay_remove()
 {
-    // Désinstallation du démon
-    //
-    exec(system::getCmdSudo() . 'systemctl disable jeedom-jeedisplay');
-    exec(system::getCmdSudo() . 'systemctl stop jeedom-jeedisplay');
-    exec(system::getCmdSudo() . 'rm /etc/systemd/system/jeedom-jeedisplay.service');
-    exec(system::getCmdSudo() . 'systemctl daemon-reload');
+    jeedisplay_cleanup_legacy_systemd();
+    if (class_exists('jeedisplay')) {
+        jeedisplay::deamon_stop();
+    }
 }

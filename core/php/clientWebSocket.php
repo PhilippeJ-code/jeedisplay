@@ -1,251 +1,341 @@
 <?php
 
+/* This file is part of Jeedom.
+ *
+ * Jeedom is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Jeedom is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Jeedom. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 class clientWebSocket
 {
+    private const MAX_PAYLOAD_SIZE = 1048576; // 1 Mo max par trame
     private $socket = null;
 
-    // Constructeur
-    //
     public function __construct()
     {
     }
 
-    // Destructeur
-    //
     public function __destruct()
     {
         $this->disconnect();
     }
 
-    // Est connecté ?
-    //
     public function isConnected(): bool
     {
-        return ($this->socket != null);
+        return is_resource($this->socket);
     }
 
-    public function connect($host='', $port=80, $headers='', &$error_string='', $timeout=100000, $ssl=false, $persistant = false, $path = '/', $context = null)
+    public function getSocket()
     {
+        return $this->socket;
+    }
 
-        // Generate a key (to convince server that the update is not random)
-        // The key is for the server to prove it i websocket aware. (We know it is)
-        $key=base64_encode(openssl_random_pseudo_bytes(16));
-      
+    public function hasBufferedData(): bool
+    {
+        if (!is_resource($this->socket)) {
+            return false;
+        }
+        $meta = stream_get_meta_data($this->socket);
+        return !empty($meta['unread_bytes']);
+    }
+
+    public function connect(
+        $host = '',
+        $port = 80,
+        $headers = array(),
+        &$error_string = '',
+        $timeout = 2,
+        $ssl = false,
+        $persistent = false,
+        $path = '/',
+        $context = null
+    ) {
+        $this->disconnect();
+
+        $host = ($host !== '' && $host !== null) ? $host : '127.0.0.1';
+        $port = intval($port) < 1 ? ($ssl ? 443 : 80) : intval($port);
+        $timeout = ($timeout > 0) ? (float) $timeout : 2.0;
+
+        $key = base64_encode(random_bytes(16));
+        $defaultPort = $ssl ? 443 : 80;
+        $formattedHost = (strpos($host, ':') !== false && $host[0] !== '[') ? ('[' . $host . ']') : $host;
+        $hostHeader = ($port === $defaultPort) ? $formattedHost : ($formattedHost . ':' . $port);
+
         $header = "GET " . $path . " HTTP/1.1\r\n"
-          ."Host: $host\r\n"
-          ."pragma: no-cache\r\n"
-          ."Upgrade: websocket\r\n"
-          ."Connection: Upgrade\r\n"
-          ."Sec-WebSocket-Key: $key\r\n"
-          ."Sec-WebSocket-Version: 13\r\n";
-      
-        // Add extra headers
-        if (!empty($headers)) {
+            . "Host: " . $hostHeader . "\r\n"
+            . "Pragma: no-cache\r\n"
+            . "Cache-Control: no-cache\r\n"
+            . "Upgrade: websocket\r\n"
+            . "Connection: Upgrade\r\n"
+            . "Sec-WebSocket-Key: " . $key . "\r\n"
+            . "Sec-WebSocket-Version: 13\r\n";
+
+        if (is_array($headers) && !empty($headers)) {
             foreach ($headers as $h) {
-                $header.=$h."\r\n";
+                $header .= $h . "\r\n";
             }
         }
-      
-        // Add end of header marker
-        $header.="\r\n";
-      
-        // Connect to server
-        $host = $host ? $host : "127.0.0.1";
-        $port = $port <1 ? ($ssl ? 443 : 80): $port;
-        $address = ($ssl ? 'ssl://' : '') . $host . ':' . $port;
-        
-        $flags = STREAM_CLIENT_CONNECT | ($persistant ? STREAM_CLIENT_PERSISTENT : 0);
+        $header .= "\r\n";
+
+        $address = ($ssl ? 'ssl://' : '') . $formattedHost . ':' . $port;
+        $flags = STREAM_CLIENT_CONNECT | ($persistent ? STREAM_CLIENT_PERSISTENT : 0);
         $ctx = $context ?? stream_context_create();
-        $this->socket = stream_socket_client($address, $errno, $errstr, 2, $flags, $ctx);
-        
-        if (!$this->socket) {
+        $errno = 0;
+        $errstr = '';
+
+        $socket = @stream_socket_client($address, $errno, $errstr, $timeout, $flags, $ctx);
+        if (!$socket) {
             $error_string = "Unable to connect to websocket server: $errstr ($errno)";
             return false;
         }
-      
-        // Set timeouts
-        stream_set_timeout($this->socket, 1, 0);
-      
-        if (!$persistant or ftell($this->socket) === 0) {
-      
- 
-            //Request upgrade to websocket
-            $rc = fwrite($this->socket, $header);
-            if (!$rc) {
-                $error_string
-              = "Unable to send upgrade header to websocket server: $errstr ($errno)";
-                return false;
-            }
-      
-            // Read response into an assotiative array of headers. Fails if upgrade failes.
-            $reaponse_header=fread($this->socket, 1024);
+        $this->socket = $socket;
 
-            // status code 101 indicates that the WebSocket handshake has completed.
-            if (stripos($reaponse_header, ' 101 ') === false
-            || stripos($reaponse_header, 'Sec-WebSocket-Accept: ') === false) {
-                $error_string = "Server did not accept to upgrade connection to websocket."
-              .$reaponse_header. E_USER_ERROR;
+        $timeoutSec = (int) floor($timeout);
+        $timeoutUsec = (int) round(($timeout - $timeoutSec) * 1000000);
+        stream_set_timeout($this->socket, $timeoutSec, $timeoutUsec);
+
+        if (!$persistent || @ftell($this->socket) === 0) {
+            if ($this->writeAll($header) === false) {
+                $error_string = 'Unable to send upgrade header to websocket server.';
+                $this->disconnect();
                 return false;
             }
-            // The key we send is returned, concatenate with "258EAFA5-E914-47DA-95CA-
-          // C5AB0DC85B11" and then base64-encoded. one can verify if one feels the need...
+
+            $response_header = '';
+            while (strlen($response_header) < 8192) {
+                $line = @fgets($this->socket, 1024);
+                if ($line === false) {
+                    break;
+                }
+                $response_header .= $line;
+                if ($line === "\r\n" || $line === "\n") {
+                    break;
+                }
+            }
+
+            if (
+                !preg_match('/^HTTP\/\d\.\d\s+101\b/i', $response_header)
+                || stripos($response_header, 'Sec-WebSocket-Accept:') === false
+            ) {
+                $error_string = 'Server did not accept to upgrade connection to websocket: ' . trim($response_header);
+                $this->disconnect();
+                return false;
+            }
         }
+
         return $this->socket;
     }
-      
+
     public function disconnect(): void
     {
-        is_resource($this->socket) && fclose($this->socket);
+        if (is_resource($this->socket)) {
+            @fclose($this->socket);
+        }
         $this->socket = null;
     }
 
-    /*============================================================================*\
-      Write to websocket
-      int websocket_write(resource $handle, string $data ,[boolean $final])
-      Write a chunk of data through the websocket, using hybi10 frame encoding
-      handle
-        the resource handle returned by websocket_open, if successful
-      data
-        Data to transport to server
-      final (optional)
-        indicate if this block is the final data block of this request. Default true
-      binary (optional)
-        indicate if this block is sent in binary or text mode.  Default false/text
-    \*============================================================================*/
-    public function write($data, $final=true, $binary=false)
+    private function writeAll(string $buffer)
     {
-        // Assemble header: FINal 0x80 | Mode (0x02 binary, 0x01 text)
-      
-        if ($binary) {
-            $header=chr(($final?0x80:0) | 0x02);
-        } // 0x02 binary mode
-        else {
-            $header=chr(($final?0x80:0) | 0x01);
-        } // 0x01 text mode
-      
-        // Mask 0x80 | payload length (0-125)
-        if (strlen($data)<126) {
-            $header.=chr(0x80 | strlen($data));
-        } elseif (strlen($data)<0xFFFF) {
-            $header.=chr(0x80 | 126) . pack("n", strlen($data));
-        } else {
-            $header.=chr(0x80 | 127) . pack("N", 0) . pack("N", strlen($data));
+        if (!$this->isConnected()) {
+            return false;
         }
-      
-        // Add mask
-        $mask=pack("N", rand(1, 0x7FFFFFFF));
-        $header.=$mask;
-      
-        // Mask application data.
-        for ($i = 0; $i < strlen($data); $i++) {
-            $data[$i]=chr(ord($data[$i]) ^ ord($mask[$i % 4]));
-        }
-      
-        return fwrite($this->socket, $header.$data);
-    }
-      
-    /*============================================================================*\
-      Read from websocket
-      string websocket_read(resource $handle [,string &error_string])
-      read a chunk of data from the server, using hybi10 frame encoding
-      handle
-        the resource handle returned by websocket_open, if successful
-      error_string (optional)
-        A referenced variable to store error messages, i any
-      Read
-      Note:
-        - This implementation waits for the final chunk of data, before returning.
-        - Reading data while handling/ignoring other kind of packages
-     \*============================================================================*/
-    public function read(&$error_string=null)
-    {
-        $data="";
-      
-        do {
-            // Read header
-            $header=fread($this->socket, 2);
-            if (!$header) {
-                $error_string = "Reading header from websocket failed.";
+        $total = strlen($buffer);
+        $written = 0;
+        while ($written < $total) {
+            $bytes = @fwrite($this->socket, substr($buffer, $written));
+            if ($bytes === false || $bytes === 0) {
                 return false;
             }
-      
-            $opcode = ord($header[0]) & 0x0F;
-            $final = ord($header[0]) & 0x80;
-            $masked = ord($header[1]) & 0x80;
-            $payload_len = ord($header[1]) & 0x7F;
-      
-            if ($payload_len == 0) {
-                return '';
+            $written += $bytes;
+        }
+        return $written;
+    }
+
+    private function buildFrame(string $data, int $opcode, bool $final = true): string
+    {
+        $header = chr(($final ? 0x80 : 0x00) | ($opcode & 0x0F));
+        $len = strlen($data);
+
+        if ($len < 126) {
+            $header .= chr(0x80 | $len);
+        } elseif ($len <= 0xFFFF) {
+            $header .= chr(0x80 | 126) . pack('n', $len);
+        } else {
+            $high = ($len >> 32) & 0xFFFFFFFF;
+            $low = $len & 0xFFFFFFFF;
+            $header .= chr(0x80 | 127) . pack('NN', $high, $low);
+        }
+
+        $mask = random_bytes(4);
+        $header .= $mask;
+
+        $masked = '';
+        for ($i = 0; $i < $len; $i++) {
+            $masked .= $data[$i] ^ $mask[$i % 4];
+        }
+
+        return $header . $masked;
+    }
+
+    public function write($data, $final = true, $binary = false)
+    {
+        if (!$this->isConnected()) {
+            return false;
+        }
+        $opcode = $binary ? 0x02 : 0x01;
+        $frame = $this->buildFrame((string) $data, $opcode, (bool) $final);
+        return $this->writeAll($frame);
+    }
+
+    private function readExact(int $length, ?string &$error_string, bool &$timedOut)
+    {
+        $timedOut = false;
+        if ($length === 0) {
+            return '';
+        }
+        $buffer = '';
+        while (strlen($buffer) < $length) {
+            $chunk = @fread($this->socket, $length - strlen($buffer));
+            if ($chunk === false) {
+                $error_string = 'Reading from websocket failed.';
+                return false;
+            }
+            if ($chunk === '') {
+                $meta = stream_get_meta_data($this->socket);
+                if (!empty($meta['timed_out'])) {
+                    $timedOut = true;
+                    $error_string = 'Reading from websocket timed out.';
+                    return false;
+                }
+                if (!empty($meta['eof']) || @feof($this->socket)) {
+                    $error_string = 'Websocket connection closed by remote host.';
+                    return false;
+                }
+                $error_string = 'Reading from websocket returned empty data.';
+                return false;
+            }
+            $buffer .= $chunk;
+        }
+        return $buffer;
+    }
+
+    public function read(&$error_string = null, &$timedOut = false)
+    {
+        $timedOut = false;
+        if (!$this->isConnected()) {
+            $error_string = 'Websocket is not connected.';
+            return false;
+        }
+
+        $data = '';
+
+        do {
+            $header = $this->readExact(2, $error_string, $timedOut);
+            if ($header === false) {
+                return false;
             }
 
-            // Get payload length extensions
-            $ext_len = 0;
-            if ($payload_len >= 0x7E) {
-                $ext_len = 2;
-                if ($payload_len == 0x7F) {
-                    $ext_len = 8;
-                }
-                $header=fread($this->socket, $ext_len);
-                if (!$header) {
-                    $error_string = "Reading header extension from websocket failed.";
+            $opcode = ord($header[0]) & 0x0F;
+            $final = (ord($header[0]) & 0x80) !== 0;
+            $masked = (ord($header[1]) & 0x80) !== 0;
+            $payload_len = ord($header[1]) & 0x7F;
+
+            if ($payload_len === 126) {
+                $ext = $this->readExact(2, $error_string, $timedOut);
+                if ($ext === false) {
                     return false;
                 }
-      
-                // Set extented paylod length
-                $payload_len= 0;
-                for ($i=0;$i<$ext_len;$i++) {
-                    $payload_len += ord($header[$i]) << ($ext_len-$i-1)*8;
+                $unpacked = unpack('nlen', $ext);
+                $payload_len = $unpacked['len'];
+            } elseif ($payload_len === 127) {
+                $ext = $this->readExact(8, $error_string, $timedOut);
+                if ($ext === false) {
+                    return false;
+                }
+                $payload_len = 0;
+                for ($i = 0; $i < 8; $i++) {
+                    $payload_len = ($payload_len << 8) | ord($ext[$i]);
                 }
             }
-      
-            // Get Mask key
+
+            if ($payload_len < 0 || $payload_len > self::MAX_PAYLOAD_SIZE) {
+                $error_string = 'Websocket frame payload exceeds maximum allowed size.';
+                $this->disconnect();
+                return false;
+            }
+
+            $mask = '';
             if ($masked) {
-                $mask=fread($this->socket, 4);
-                if (!$mask) {
-                    $error_string = "Reading header mask from websocket failed.";
+                $mask = $this->readExact(4, $error_string, $timedOut);
+                if ($mask === false) {
                     return false;
                 }
             }
-      
-            // Get payload
-            $frame_data='';
-            do {
-                $frame= fread($this->socket, $payload_len);
-                if (!$frame) {
-                    $error_string = "Reading from websocket failed.";
+
+            $frame_data = '';
+            if ($payload_len > 0) {
+                $frame_data = $this->readExact($payload_len, $error_string, $timedOut);
+                if ($frame_data === false) {
                     return false;
                 }
-                $payload_len -= strlen($frame);
-                $frame_data.=$frame;
-            } while ($payload_len>0);
-      
-            // Handle ping requests (sort of) send pong and continue to read
-            if ($opcode == 9) {
-                // Assamble header: FINal 0x80 | Opcode 0x0A + Mask on 0x80 with zero payload
-                fwrite($this->socket, chr(0x8A) . chr(0x80) . pack("N", rand(1, 0x7FFFFFFF)));
-                continue;
-      
-            // Close
-            } elseif ($opcode == 8) {
-                fclose($this->socket);
-                $this->socket = null;
-      
-            // 0 = continuation frame, 1 = text frame, 2 = binary frame
-            } elseif ($opcode < 3) {
-                // Unmask data
-                $data_len=strlen($frame_data);
                 if ($masked) {
-                    for ($i = 0; $i < $data_len; $i++) {
-                        $data.= $frame_data[$i] ^ $mask[$i % 4];
+                    $unmasked = '';
+                    $len = strlen($frame_data);
+                    for ($i = 0; $i < $len; $i++) {
+                        $unmasked .= $frame_data[$i] ^ $mask[$i % 4];
                     }
-                } else {
-                    $data.= $frame_data;
+                    $frame_data = $unmasked;
                 }
+            }
+
+            // Ping (0x09) -> reply with Pong (0x0A) echoing payload
+            if ($opcode === 0x09) {
+                $pong = $this->buildFrame($frame_data, 0x0A, true);
+                $this->writeAll($pong);
+                if ($data === '') {
+                    return '';
+                }
+                $final = false;
+                continue;
+            }
+
+            // Pong (0x0A) -> ignore
+            if ($opcode === 0x0A) {
+                if ($data === '') {
+                    return '';
+                }
+                $final = false;
+                continue;
+            }
+
+            // Close (0x08) -> acknowledge and close
+            if ($opcode === 0x08) {
+                $closeFrame = $this->buildFrame('', 0x08, true);
+                $this->writeAll($closeFrame);
+                $this->disconnect();
+                $error_string = 'Websocket closed by remote host.';
+                return false;
+            }
+
+            // Continuation (0x00), Text (0x01), Binary (0x02)
+            if ($opcode <= 0x02) {
+                $data .= $frame_data;
             } else {
+                $final = false;
                 continue;
             }
         } while (!$final);
-      
+
         return $data;
     }
 }

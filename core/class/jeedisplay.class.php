@@ -16,291 +16,330 @@
  * along with Jeedom. If not, see <http://www.gnu.org/licenses/>.
  */
 
-  require_once __DIR__  . '/../../../../core/php/core.inc.php';
+require_once __DIR__ . '/../../../../core/php/core.inc.php';
 
-  class jeedisplay extends eqLogic
-  {
-      public static function deamon_info()
-      {
-          $return = array();
+class jeedisplay extends eqLogic
+{
+    public static function deamon_info()
+    {
+        $return = array();
+        $return['log'] = 'jeedisplay';
+        $return['state'] = 'nok';
+        $pid_file = jeedom::getTmpFolder('jeedisplay') . '/deamon.pid';
+        if (file_exists($pid_file)) {
+            $pid = intval(trim((string) @file_get_contents($pid_file)));
+            if ($pid > 0 && @posix_getsid($pid)) {
+                $return['state'] = 'ok';
+            } else {
+                @unlink($pid_file);
+            }
+        }
+        $return['launchable'] = 'ok';
+        return $return;
+    }
 
-          $status = trim(shell_exec('systemctl is-active jeedom-jeedisplay'));
-          $return['state'] = ($status === 'active') ? 'ok' : 'nok';
+    public static function deamon_start($_debug = false)
+    {
+        self::deamon_stop();
+        $deamon_info = self::deamon_info();
+        if ($deamon_info['launchable'] != 'ok') {
+            throw new Exception(__('Veuillez vérifier la configuration', __FILE__));
+        }
+        $pid_file = jeedom::getTmpFolder('jeedisplay') . '/deamon.pid';
+        $cmd = 'php ' . escapeshellarg(__DIR__ . '/../php/salsa.php');
+        $cmd .= ' --pidfile ' . escapeshellarg($pid_file);
+        $cmd .= ' --loglevel ' . escapeshellarg(log::convertLogLevel(log::getLogLevel('jeedisplay')));
+        log::add('jeedisplay', 'info', 'Lancement démon jeedisplay : ' . $cmd);
+        exec($cmd . ' >> ' . escapeshellarg(log::getPathToLog('jeedisplay')) . ' 2>&1 &');
+        $i = 0;
+        while ($i < 30) {
+            $deamon_info = self::deamon_info();
+            if ($deamon_info['state'] == 'ok') {
+                break;
+            }
+            sleep(1);
+            $i++;
+        }
+        if ($i >= 30) {
+            log::add('jeedisplay', 'error', __('Impossible de lancer le démon jeedisplay, vérifiez le log', __FILE__), 'unableStartDeamon');
+            return false;
+        }
+        message::removeAll('jeedisplay', 'unableStartDeamon');
+        log::add('jeedisplay', 'info', 'Démon jeedisplay lancé');
+        return true;
+    }
 
-          $return['launchable'] = 'ok';
-          if (!file_exists('/etc/systemd/system/jeedom-jeedisplay.service')) {
-              $return['launchable'] = 'nok';
-              $return['launchable_message'] = __('Le démon n\'est pas installé ', __FILE__);
-          }
-          return $return;
-      }
+    public static function deamon_stop()
+    {
+        $pid_file = jeedom::getTmpFolder('jeedisplay') . '/deamon.pid';
+        if (file_exists($pid_file)) {
+            $pid = intval(trim((string) @file_get_contents($pid_file)));
+            if ($pid > 0) {
+                system::kill($pid);
+            }
+            @unlink($pid_file);
+        }
+        system::kill('salsa.php');
+        sleep(1);
+    }
 
-      public static function deamon_start($_debug = false)
-      {
-          exec(system::getCmdSudo() . 'systemctl restart jeedom-jeedisplay');
-          $i = 0;
-          while ($i < 30) {
-              $deamon_info = self::deamon_info();
-              if ($deamon_info['state'] == 'ok') {
-                  break;
-              }
-              sleep(1);
-              $i++;
-          }
-          if ($i >= 30) {
-              log::add('jeedisplay', 'error', 'Unable to start daemon');
-              return false;
-          }
-      }
+    public static function reloadDeamon()
+    {
+        $pid_file = jeedom::getTmpFolder('jeedisplay') . '/deamon.pid';
+        if (file_exists($pid_file)) {
+            $pid = intval(trim((string) @file_get_contents($pid_file)));
+            if ($pid > 0 && function_exists('posix_kill') && @posix_getsid($pid)) {
+                $sighup = defined('SIGHUP') ? SIGHUP : 1;
+                @posix_kill($pid, $sighup);
+                return;
+            }
+        }
+    }
 
-      public static function deamon_stop()
-      {
-          exec(system::getCmdSudo() . 'systemctl stop jeedom-jeedisplay');
-      }
-    
-      public static function health()
-      {
-          $return = array();
+    public static function health()
+    {
+        $return = array();
 
-          foreach (self::byType('jeedisplay') as $jeedisplay) {
-              if ($jeedisplay->getIsEnable() == 1) {
-                  $adresse_ip = $jeedisplay->getConfiguration('adresse_ip', '');
-                  $state = "NOK";
-                  $obj = $jeedisplay->getCmd(null, 'status');
-                  if (is_object($obj)) {
-                      $statut = $obj->execCmd();
-                      if ($statut == "Connecté") {
-                          $state = "OK";
-                      }
-                  }
-      
-                  $return[] = array(
-                        'test' => __('Connexion au module', __FILE__) . ' ' . $adresse_ip,
-                        'result' => $state,
-                        'advice' => '',
-                        'state' => ($state == 'OK')
-                    );
-              }
-          }
-          return $return;
-      }
-    
-      public function EstConnecte()
-      {
-          $cmd = $this->getCmd(null, 'status');
-          if (is_object($cmd)) {
-              $cmd->event('Connecté');
-          }
+        foreach (self::byType('jeedisplay', true) as $jeedisplay) {
+            $adresse_ip = $jeedisplay->getConfiguration('adresse_ip', '');
+            $state = 'NOK';
+            $obj = $jeedisplay->getCmd(null, 'status');
+            if (is_object($obj)) {
+                $statut = $obj->execCmd();
+                if ($statut == 'Connecté') {
+                    $state = 'OK';
+                }
+            }
 
-          $cmd = $this->getCmd(null, 'connectionDate');
-          if (is_object($cmd)) {
-              $date = new DateTime();
-              $date = $date->format('d-m-Y H:i:s');
-              $cmd->event($date);
-          }
+            $return[] = array(
+                'test' => __('Connexion au module', __FILE__) . ' ' . $adresse_ip,
+                'result' => $state,
+                'advice' => ($state == 'OK') ? '' : __('Vérifiez que le module est allumé et joignable sur le réseau', __FILE__),
+                'state' => ($state == 'OK')
+            );
+        }
+        return $return;
+    }
 
-          $listeCmds = $this->getCache('listeCmds', '');
-          if (!is_array($listeCmds)) {
-              $listeCmds = array();
-          }
+    public function estConnecte()
+    {
+        $cmd = $this->getCmd(null, 'status');
+        if (is_object($cmd)) {
+            $cmd->event('Connecté');
+        }
 
-          $idVirtuel = $this->getConfiguration('virtuel');
-          foreach (cmd::byEqLogicId($idVirtuel) as $commande) {
-              $cmdId = $commande->getId();
-              $type = $commande->getType();
-              if ($type === "info") {
-                $val = $commande->execCmd();
-                $listeCmds[] = 'id:'.$cmdId.':'.$val;
-              }
-          }
+        $cmd = $this->getCmd(null, 'connectionDate');
+        if (is_object($cmd)) {
+            $date = new DateTime();
+            $cmd->event($date->format('d-m-Y H:i:s'));
+        }
 
-          $this->setCache('listeCmds', $listeCmds);
-      }
+        $listeCmds = array();
+        $idVirtuel = $this->getConfiguration('virtuel', '');
+        if ($idVirtuel !== '') {
+            $commandes = cmd::byEqLogicId($idVirtuel);
+            if (is_array($commandes)) {
+                foreach ($commandes as $commande) {
+                    if ($commande->getType() === 'info') {
+                        $val = $commande->execCmd();
+                        $listeCmds[] = 'id:' . $commande->getId() . ':' . $val;
+                    }
+                }
+            }
+        }
 
-      public function broadcast($events)
-      {
-          
-          $listeCmds = $this->getCache('listeCmds', '');
-          if (!is_array($listeCmds)) {
-              $listeCmds = array();
-          }
+        return $listeCmds;
+    }
 
-          $idVirtuel = $this->getConfiguration('virtuel');
-          $n = count($events['result']);
-          for ($i=0; $i<$n; $i++) {
-              $cmdId = intval($events['result'][$i]['option']['cmd_id']);
-              $val = $events['result'][$i]['option']['display_value'];
+    public function broadcast($events)
+    {
+        $listeCmds = array();
+        $idVirtuel = $this->getConfiguration('virtuel', '');
+        if ($idVirtuel === '' || !is_array($events) || !isset($events['result']) || !is_array($events['result'])) {
+            return $listeCmds;
+        }
 
-              foreach (cmd::byEqLogicId($idVirtuel) as $commande) {
-                  $id = $commande->getId();
-                  if ($id == $cmdId) {
-                      $listeCmds[] = 'id:'.$cmdId.':'.$val;
-                      break;
-                  }
-              }             
-           }
-          $this->setCache('listeCmds', $listeCmds);
-      }
+        $commandes = cmd::byEqLogicId($idVirtuel);
+        if (!is_array($commandes) || count($commandes) === 0) {
+            return $listeCmds;
+        }
 
-      // Créer les commandes remontées par le device
-      //
-      public function creerCommandes($elements)
-      {
-          $n = count($elements);
-          $i = 2;
-          $idMaster = null;
+        $virtualCmdIds = array();
+        foreach ($commandes as $commande) {
+            if ($commande->getType() === 'info') {
+                $virtualCmdIds[intval($commande->getId())] = true;
+            }
+        }
 
-          $o=0;
-          while ($i+3 < $n) {
-              $obj = $this->getCmd(null, $elements[1] . '_' . $elements[$i]);
-              if (!is_object($obj)) {
-                  $obj = new jeedisplayCmd();
-                  $obj->setName(__($elements[$i], __FILE__));
-                  $obj->setEqLogic_id($this->getId());
-                  $obj->setLogicalId($elements[1] . '_' . $elements[$i]);
-                  $obj->setType($elements[$i+1]);
-                  $obj->setSubType($elements[$i+2]);
-                  if (($elements[$i+3] === 'slave') && ($idMaster !== null)) {
-                      $obj->setValue($idMaster);
-                  }
-                  $obj->setOrder($o+1);
-                  $obj->save();
-              }
-              if ($elements[$i+3] === 'master') {
-                  $idMaster = $obj->getId();
-              }
+        foreach ($events['result'] as $event) {
+            if (!is_array($event) || !isset($event['name']) || $event['name'] !== 'cmd::update') {
+                continue;
+            }
+            if (!isset($event['option']) || !is_array($event['option']) || !isset($event['option']['cmd_id'])) {
+                continue;
+            }
+            $cmdId = intval($event['option']['cmd_id']);
+            if (isset($virtualCmdIds[$cmdId])) {
+                $val = $event['option']['display_value'] ?? ($event['option']['value'] ?? '');
+                $listeCmds[] = 'id:' . $cmdId . ':' . $val;
+            }
+        }
 
-              $o++;
-              $i += 4;
-          }
-      }
-      public function execute($commande)
-      {
-          $elements = explode(':', $commande);
-          $n = count($elements);
-          if ($n > 1) {
-              if ($elements[0] == 'Scenario') {
-                  $id = $elements[1];
-                  $scenario = scenario::byid($id);
-                  if (is_object($scenario)) {
-                      $scenario->execute($options);
-                  }
-              } elseif ($elements[0] == 'Equipement') {
-                  $oldEquipement = $this->getConfiguration('oldEquipement', '');
-                  if ($oldEquipement !== $elements[1]) {
-                      log::add('jeedisplay', 'debug', 'Suppression');
-                      $Cmds = $this->getCmd();
-                      foreach ($Cmds as $Cmd) {
-                          if (($Cmd->getLogicalId() != 'status') && ($Cmd->getLogicalId() != 'connectionDate')) {
-                              $Cmd->remove();
-                          }
-                      }
-                      $this->setConfiguration('oldEquipement', $elements[1])->save(true);
-                  }
-                  $this->creerCommandes($elements);
-              } elseif ($elements[0] == 'Commande') {
-                  if ($n == 3) {
-                      $cmd = $this->getCmd(null, $elements[1]);
-                      if (is_object($cmd)) {
-                          if ($cmd->getType() == 'info') {
-                              if ($cmd->getSubType() == 'numeric') {
-                                  $cmd->event(floatval($elements[2]));
-                              } else {
-                                  $cmd->event($elements[2]);
-                              }
-                          }
-                      }
-                  }
-              }
-          }
-      }
+        return $listeCmds;
+    }
 
-      // Fonction exécutée automatiquement avant la création de l'équipement
-      //
-      public function preInsert()
-      {
-      }
+    // Créer les commandes remontées par le device
+    //
+    public function creerCommandes($elements)
+    {
+        $n = count($elements);
+        $i = 2;
+        $idMaster = null;
 
-      // Fonction exécutée automatiquement après la création de l'équipement
-      //
-      public function postInsert()
-      {
-      }
+        $order = 3;
+        while ($i + 3 < $n) {
+            $logicalId = $elements[1] . '_' . $elements[$i];
+            $obj = $this->getCmd(null, $logicalId);
+            if (!is_object($obj)) {
+                $obj = new jeedisplayCmd();
+                $obj->setName($elements[$i]);
+                $obj->setEqLogic_id($this->getId());
+                $obj->setLogicalId($logicalId);
+                $obj->setType($elements[$i + 1]);
+                $obj->setSubType($elements[$i + 2]);
+                if (($elements[$i + 3] === 'slave') && ($idMaster !== null)) {
+                    $obj->setValue($idMaster);
+                }
+                $obj->setOrder($order);
+                $obj->save();
+            }
+            if ($elements[$i + 3] === 'master') {
+                $idMaster = $obj->getId();
+            }
 
-      // Fonction exécutée automatiquement avant la mise à jour de l'équipement
-      //
-      public function preUpdate()
-      {
-      }
+            $order++;
+            $i += 4;
+        }
+    }
 
-      // Fonction exécutée automatiquement après la mise à jour de l'équipement
-      //
-      public function postUpdate()
-      {
-      }
+    public function execute($commande)
+    {
+        if (!is_string($commande) || $commande === '') {
+            return;
+        }
 
-      // Fonction exécutée automatiquement avant la sauvegarde (création ou mise à jour) de l'équipement
-      //
-      public function preSave()
-      {
-      }
+        $header = explode(':', $commande, 2);
+        if (count($header) < 2) {
+            return;
+        }
 
-      // Fonction exécutée automatiquement après la sauvegarde (création ou mise à jour) de l'équipement
-      //
-      public function postSave()
-      {
-          // Statut
-          //
-          $status = $this->getCmd(null, 'status');
-          if (!is_object($status)) {
-              $status = new jeedisplayCmd();
-              $status->setName(__('Statut', __FILE__));
-              $status->setIsVisible(1);
-              $status->setIsHistorized(0);
-          }
-          $status->setEqLogic_id($this->getId());
-          $status->setLogicalId('status');
-          $status->setType('info');
-          $status->setSubType('string');
-          $status->setOrder(1);
-          $status->save();
+        if ($header[0] === 'Scenario') {
+            $id = $header[1];
+            $scenario = scenario::byId($id);
+            if (is_object($scenario)) {
+                $scenario->launch('jeedisplay', __('Déclenché par jeedisplay', __FILE__));
+            }
+        } elseif ($header[0] === 'Equipement') {
+            $elements = explode(':', $commande);
+            if ($elements[1] === '') {
+                return;
+            }
+            $oldEquipement = $this->getConfiguration('oldEquipement', '');
+            if ($oldEquipement !== $elements[1]) {
+                log::add('jeedisplay', 'debug', 'Suppression des anciennes commandes de l\'équipement');
+                $cmds = $this->getCmd();
+                foreach ($cmds as $cmd) {
+                    if (($cmd->getLogicalId() != 'status') && ($cmd->getLogicalId() != 'connectionDate')) {
+                        $cmd->remove();
+                    }
+                }
+                $this->setConfiguration('oldEquipement', $elements[1])->save(true);
+            }
+            $this->creerCommandes($elements);
+        } elseif ($header[0] === 'Commande') {
+            $parts = explode(':', $commande, 3);
+            if (count($parts) === 3) {
+                $cmd = $this->getCmd(null, $parts[1]);
+                if (is_object($cmd) && $cmd->getType() == 'info') {
+                    if ($cmd->getSubType() == 'numeric') {
+                        $cmd->event(floatval($parts[2]));
+                    } else {
+                        $cmd->event($parts[2]);
+                    }
+                }
+            }
+        }
+    }
 
-          // Date de connexion
-          //
-          $obj = $this->getCmd(null, 'connectionDate');
-          if (!is_object($obj)) {
-              $obj = new viessmannIotCmd();
-              $obj->setName(__('Date de connexion', __FILE__));
-              $obj->setIsVisible(1);
-              $obj->setIsHistorized(0);
-          }
-          $obj->setEqLogic_id($this->getId());
-          $obj->setType('info');
-          $obj->setSubType('string');
-          $obj->setLogicalId('connectionDate');
-          $obj->save();
+    // Fonction exécutée automatiquement avant la sauvegarde (création ou mise à jour) de l'équipement
+    //
+    public function preSave()
+    {
+        $adresse_ip = trim((string) $this->getConfiguration('adresse_ip', ''));
+        $this->setConfiguration('adresse_ip', $adresse_ip);
+        if ($adresse_ip !== '' && filter_var($adresse_ip, FILTER_VALIDATE_IP) === false) {
+            throw new Exception(__('L\'adresse IP du module n\'est pas valide : ', __FILE__) . $adresse_ip);
+        }
 
-          self::deamon_start();
-      }
+        $virtuel = $this->getConfiguration('virtuel', '');
+        if ($virtuel !== '' && !is_object(eqLogic::byId($virtuel))) {
+            throw new Exception(__('L\'équipement virtuel sélectionné n\'existe pas', __FILE__));
+        }
+    }
 
-      // Fonction exécutée automatiquement avant la suppression de l'équipement
-      //
-      public function preRemove()
-      {
-      }
+    // Fonction exécutée automatiquement après la sauvegarde (création ou mise à jour) de l'équipement
+    //
+    public function postSave()
+    {
+        // Statut
+        //
+        $status = $this->getCmd(null, 'status');
+        if (!is_object($status)) {
+            $status = new jeedisplayCmd();
+            $status->setName(__('Statut', __FILE__));
+            $status->setIsVisible(1);
+            $status->setIsHistorized(0);
+        }
+        $status->setEqLogic_id($this->getId());
+        $status->setLogicalId('status');
+        $status->setType('info');
+        $status->setSubType('string');
+        $status->setOrder(1);
+        $status->save();
 
-      // Fonction exécutée automatiquement après la suppression de l'équipement
-      //
-      public function postRemove()
-      {
-      }
-  }
-  
-  class jeedisplayCmd extends cmd
-  {
-      // Exécution d'une commande
-      //
-      public function execute($_options = array())
-      {
-      }
-  }
+        // Date de connexion
+        //
+        $obj = $this->getCmd(null, 'connectionDate');
+        if (!is_object($obj)) {
+            $obj = new jeedisplayCmd();
+            $obj->setName(__('Date de connexion', __FILE__));
+            $obj->setIsVisible(1);
+            $obj->setIsHistorized(0);
+        }
+        $obj->setEqLogic_id($this->getId());
+        $obj->setType('info');
+        $obj->setSubType('string');
+        $obj->setLogicalId('connectionDate');
+        $obj->setOrder(2);
+        $obj->save();
+
+        self::reloadDeamon();
+    }
+
+    // Fonction exécutée automatiquement après la suppression de l'équipement
+    //
+    public function postRemove()
+    {
+        self::reloadDeamon();
+    }
+}
+
+class jeedisplayCmd extends cmd
+{
+    // Exécution d'une commande
+    //
+    public function execute($_options = array())
+    {
+        log::add('jeedisplay', 'debug', 'Exécution commande ' . $this->getLogicalId());
+    }
+}

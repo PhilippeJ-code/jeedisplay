@@ -1,12 +1,11 @@
 <?php
-  if (!isConnect('admin')) {
-      throw new Exception('{{401 - Accès non autorisé}}');
-  }
+if (!isConnect('admin')) {
+    throw new Exception('{{401 - Accès non autorisé}}');
+}
 
-  $plugin = plugin::byId('jeedisplay');
-  sendVarToJS('eqType', $plugin->getId());
-  $eqLogics = eqLogic::byType($plugin->getId());
-
+$plugin = plugin::byId('jeedisplay');
+sendVarToJS('eqType', $plugin->getId());
+$eqLogics = eqLogic::byType($plugin->getId());
 ?>
 
 <div class="row row-overflow">
@@ -23,17 +22,19 @@
         <br>
         <span>{{Configuration}}</span>
       </div>
+      <div class="cursor logoSecondary" id="bt_healthjeedisplay">
+        <i class="fas fa-medkit"></i>
+        <br>
+        <span>{{Santé}}</span>
+      </div>
     </div>
     <legend><i class="fas fa-table"></i> {{Mes équipements}}</legend>
     <input class="form-control" placeholder="{{Rechercher}}" id="in_searchEqlogic" />
     <div class="eqLogicThumbnailContainer">
       <?php
-
-        // Affiche la liste des équipements
-        //
         foreach ($eqLogics as $eqLogic) {
             $opacity = ($eqLogic->getIsEnable()) ? '' : 'disableCard';
-            echo '<div class="eqLogicDisplayCard cursor '.$opacity.'" data-eqLogic_id="' . $eqLogic->getId() . '">';
+            echo '<div class="eqLogicDisplayCard cursor ' . $opacity . '" data-eqLogic_id="' . $eqLogic->getId() . '">';
             echo '<img src="' . $plugin->getPathImgIcon() . '"/>';
             echo '<br>';
             echo '<span class="name">' . $eqLogic->getHumanName(true, true) . '</span>';
@@ -82,9 +83,11 @@
                 <select id="sel_object" class="eqLogicAttr form-control" data-l1key="object_id">
                   <option value="">{{Aucun}}</option>
                   <?php
-                    foreach (jeeObject::all() as $object) {
-                        echo '<option value="' . $object->getId() . '">' . $object->getName() . '</option>';
+                    $options = '';
+                    foreach ((jeeObject::buildTree(null, false)) as $object) {
+                        $options .= '<option value="' . $object->getId() . '">' . str_repeat('&nbsp;&nbsp;', $object->getConfiguration('parentNumber')) . htmlspecialchars($object->getName(), ENT_QUOTES, 'UTF-8') . '</option>';
                     }
+                    echo $options;
                   ?>
                 </select>
               </div>
@@ -116,21 +119,23 @@
             <div class="form-group">
               <label class="col-md-3 control-label">{{Virtuel}}</label>
               <div class="col-md-3">
-                <select required class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="virtuel">
-                  <option value="" disabled selected>{{Sélectionnez un virtuel}}</option>
+                <select class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="virtuel">
+                  <option value="">{{Sélectionnez un virtuel}}</option>
                   <?php
-                    foreach (eqLogic::byType("virtual") as $eqLogic) 
-                    {
-                      if ($eqLogic->getIsEnable()) 
-                      {
-                        echo '<option value="' . $eqLogic->getId() . '">' . $eqLogic->getName() . '</option>';
-                      }
+                    try {
+                        foreach (eqLogic::byType('virtual') as $virtual) {
+                            if ($virtual->getIsEnable()) {
+                                echo '<option value="' . $virtual->getId() . '">' . htmlspecialchars($virtual->getHumanName(), ENT_QUOTES, 'UTF-8') . '</option>';
+                            }
+                        }
+                    } catch (Throwable $e) {
+                        // Plugin virtual non installé
                     }
                   ?>
                 </select>
               </div>
             </div>
-            
+
             <div class="form-group">
               <label class="col-sm-3 control-label help"
                 data-help="{{Adresse IP attribuée au premier lancement du module}}">{{Adresse IP du module :}}</label>
@@ -150,8 +155,11 @@
         <table id="table_cmd" class="table table-bordered table-condensed">
           <thead>
             <tr>
+              <th>{{Id}}</th>
               <th>{{Nom}}</th>
               <th>{{Type}}</th>
+              <th>{{Paramètres}}</th>
+              <th>{{Etat}}</th>
               <th>{{Action}}</th>
             </tr>
           </thead>
